@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Tiny Tetris (text)</title>
+  <style>
+    body { background:#0b1220; color:#e6f0ff; font-family: "DejaVu Sans Mono", "Courier New", monospace; padding:18px; }
+    h1 { margin:0 0 8px 0; font-size:18px }
+    .container { display:flex; gap:12px; align-items:flex-start }
+    pre#board { background:#061224; padding:10px; border-radius:6px; color:#9be8ff; line-height:1; font-size:14px; }
+    .info { color:#dbeffd; font-size:13px }
+    pre#next { background:#061224; padding:8px; border-radius:6px; color:#ffd59b; margin-bottom:8px }
+    .small { font-size:12px; color:#9fb6d9 }
+    .hint { margin-top:8px; color:#9fb6d9 }
+  </style>
+</head>
+<body>
+  <h1>Tiny Tetris — text edition</h1>
+  <div class="container">
+    <pre id="board" aria-label="tetris board"></pre>
+    <div class="info">
+      <pre id="next"></pre>
+      <div>Score: <span id="score">0</span></div>
+      <div>Lines: <span id="lines">0</span></div>
+      <div>Level: <span id="level">1</span></div>
+      <div class="hint small">Controls: ← → move • ↓ soft drop • ↑ rotate • Space hard drop • P pause • R restart</div>
+    </div>
+  </div>
+
+  <script>
+    // Tiny Tetris (text) — single-file inline JS
+    const COLS = 10, ROWS = 20;
+    const EMPTY = 0;
+    const EMPTY_CHAR = '.'; // text for empty cell
+    const LOCKED_CHAR = '#'; // locked cell
+    const FALL_CHAR = '@'; // falling piece
+
+    // 4x4 base matrices for each tetromino (0/1)
+    const BASES = {
+      I: [
+        [0,0,0,0],
+        [1,1,1,1],
+        [0,0,0,0],
+        [0,0,0,0]
+      ],
+      J: [
+        [1,0,0,0],
+        [1,1,1,0],
+        [0,0,0,0],
+        [0,0,0,0]
+      ],
+      L: [
+        [0,0,1,0],
+        [1,1,1,0],
+        [0,0,0,0],
+        [0,0,0,0]
+      ],
+      O: [
+        [0,1,1,0],
+        [0,1,1,0],
+        [0,0,0,0],
+        [0,0,0,0]
+      ],
+      S: [
+        [0,1,1,0],
+        [1,1,0,0],
+        [0,0,0,0],
+        [0,0,0,0]
+      ],
+      Z: [
+        [1,1,0,0],
+        [0,1,1,0],
+        [0,0,0,0],
+        [0,0,0,0]
+      ],
+      T: [
+        [0,1,0,0],
+        [1,1,1,0],
+        [0,0,0,0],
+        [0,0,0,0]
+      ]
+    };
+
+    // rotate a 4x4 matrix 90deg clockwise
+    function rotateMat(m) {
+      const n = 4; const r = Array.from({length:n}, ()=>Array(n).fill(0));
+      for (let i=0;i<n;i++) for (let j=0;j<n;j++) r[i][j] = m[n-1-j][i];
+      return r;
+    }
+
+    // generate rotation states for each base
+    const TETROMINOES = {};
+    for (const k in BASES) {
+      const states = [];
+      let m = BASES[k];
+      for (let i=0;i<4;i++) {
+        states.push(m);
+        m = rotateMat(m);
+      }
+      // remove duplicate states (O, I have 2 unique states)
+      const uniq = [];
+      for (const s of states) {
+        if (!uniq.some(u=>u.flat().join(',')===s.flat().join(','))) uniq.push(s);
+      }
+      TETROMINOES[k] = uniq;
+    }
+
+    function emptyBoard() {
+      return Array.from({length:ROWS}, ()=>Array(COLS).fill(EMPTY));
+    }
+
+    let board = emptyBoard();
+    let score = 0, lines = 0, level = 1;
+    let current = null; // {kind, rotIndex, row, col}
+    let nextPiece = randomPiece();
+    let dropInterval = 600; // ms
+    let dropTimer = null;
+    let gameOver = false;
+    let paused = false;
+
+    const boardEl = document.getElementById('board');
+    const nextEl = document.getElementById('next');
+    const scoreEl = document.getElementById('score');
+    const linesEl = document.getElementById('lines');
+    const levelEl = document.getElementById('level');
+
+    function randomPiece() {
+      const keys = Object.keys(TETROMINOES);
+      const k = keys[Math.floor(Math.random()*keys.length)];
+      return { kind: k, rot: 0 };
+    }
+
+    function spawn() {
+      current = { kind: nextPiece.kind, rot: 0, row: -2, col: Math.floor((COLS-4)/2) };
+      nextPiece = randomPiece();
+      if (!validPosition(current, current.row, current.col, current.rot)) {
+        gameOver = true; clearInterval(dropTimer); render();
+      }
+    }
+
+    function cellsFor(piece, rotIndex) {
+      const mat = TETROMINOES[piece.kind][rotIndex];
+      const cells = [];
+      for (let r=0;r<4;r++) for (let c=0;c<4;c++) if (mat[r][c]) cells.push([r,c]);
+      return cells;
+    }
+
+    function validPosition(piece, row, col, rot) {
+      const cells = cellsFor(piece, rot);
+      for (const [r,c] of cells) {
+        const br = row + r;
+        const bc = col + c;
+        if (bc < 0 || bc >= COLS) return false;
+        if (br >= ROWS) return false;
+        if (br >= 0 && board[br][bc] !== EMPTY) return false;
+      }
+      return true;
+    }
+
+    function lockPiece() {
+      const cells = cellsFor(current, current.rot);
+      for (const [r,c] of cells) {
+        const br = current.row + r;
+        const bc = current.col + c;
+        if (br >= 0) board[br][bc] = 1; // mark locked
+      }
+      clearLines();
+      spawn();
+    }
+
+    function clearLines() {
+      let removed = 0;
+      for (let r=ROWS-1;r>=0;r--) {
+        if (board[r].every(v=>v!==EMPTY)) {
+          board.splice(r,1);
+          board.unshift(Array(COLS).fill(EMPTY));
+          removed++;
+          r++; // re-check same row index after splice
+        }
+      }
+      if (removed>0) {
+        // scoring: 100 * (2^(n-1))
+        score += 100 * (2**(removed-1)) * level;
+        lines += removed;
+        level = 1 + Math.floor(lines/10);
+        updateSpeed();
+      }
+    }
+
+    function updateSpeed() {
+      dropInterval = Math.max(80, 600 - (level-1)*40);
+      if (dropTimer) { clearInterval(dropTimer); dropTimer = setInterval(tick, dropInterval); }
+    }
+
+    function tick() {
+      if (gameOver || paused) return;
+      if (!current) spawn();
+      if (canMove(1,0)) {
+        current.row += 1;
+      } else {
+        // lock
+        lockPiece();
+      }
+      render();
+    }
+
+    function canMove(drow, dcol) {
+      return validPosition(current, current.row + drow, current.col + dcol, current.rot);
+    }
+
+    function move(dcol) {
+      if (gameOver || paused || !current) return;
+      if (validPosition(current, current.row, current.col + dcol, current.rot)) {
+        current.col += dcol; render();
+      }
+    }
+
+    function softDrop() {
+      if (gameOver || paused || !current) return;
+      if (canMove(1,0)) { current.row += 1; score += 1; render(); }
+      else { lockPiece(); render(); }
+    }
+
+    function hardDrop() {
+      if (gameOver || paused || !current) return;
+      let d = 0;
+      while (validPosition(current, current.row + d + 1, current.col, current.rot)) d++;
+      current.row += d;
+      score += 2*d;
+      lockPiece(); render();
+    }
+
+    function rotate(dir=1) {
+      if (gameOver || paused || !current) return;
+      const nextRot = (current.rot + dir + TETROMINOES[current.kind].length) % TETROMINOES[current.kind].length;
+      // try wall kicks: 0, -1, +1, -2, +2
+      const kicks = [0,-1,1,-2,2];
+      for (const k of kicks) {
+        if (validPosition(current, current.row, current.col + k, nextRot)) {
+          current.rot = nextRot; current.col += k; render(); return;
+        }
+      }
+      // else fail
+    }
+
+    function render() {
+      // copy board to chars
+      const out = board.map(row=>row.map(v=> v===EMPTY ? EMPTY_CHAR : LOCKED_CHAR));
+      if (current) {
+        const cells = cellsFor(current,current.rot);
+        for (const [r,c] of cells) {
+          const br = current.row + r;
+          const bc = current.col + c;
+          if (br >= 0 && br < ROWS && bc >=0 && bc < COLS) out[br][bc] = FALL_CHAR;
+        }
+      }
+      boardEl.textContent = out.map(r=>r.join(' ')).join('\n');
+      // next piece preview
+      const nm = TETROMINOES[nextPiece.kind][0];
+      nextEl.textContent = nm.map(r=>r.map(v=> v?LOCKED_CHAR:EMPTY_CHAR).join(' ')).join('\n');
+      scoreEl.textContent = score;
+      linesEl.textContent = lines;
+      levelEl.textContent = level;
+
+      if (gameOver) {
+        boardEl.textContent += '\n\n  GAME OVER — press R to restart';
+      } else if (paused) {
+        boardEl.textContent += '\n\n  PAUSED';
+      }
+    }
+
+    // input
+    window.addEventListener('keydown', (e)=>{
+      if (e.key === 'ArrowLeft') { move(-1); e.preventDefault(); }
+      else if (e.key === 'ArrowRight') { move(1); e.preventDefault(); }
+      else if (e.key === 'ArrowDown') { softDrop(); e.preventDefault(); }
+      else if (e.key === 'ArrowUp') { rotate(1); e.preventDefault(); }
+      else if (e.code === 'Space') { hardDrop(); e.preventDefault(); }
+      else if (e.key === 'p' || e.key === 'P') { paused = !paused; render(); }
+      else if (e.key === 'r' || e.key === 'R') { restart(); }
+    });
+
+    function restart() {
+      board = emptyBoard(); score = 0; lines = 0; level = 1; gameOver = false; paused = false; nextPiece = randomPiece(); current = null; updateSpeed(); render(); if (!dropTimer) dropTimer = setInterval(tick, dropInterval);
+    }
+
+    // start
+    updateSpeed(); dropTimer = setInterval(tick, dropInterval); render();
+
+    // small accessibility: focus so keydown works
+    window.focus();
+  </script>
+</body>
+</html>
